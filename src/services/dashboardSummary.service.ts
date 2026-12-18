@@ -28,6 +28,14 @@ export type OperationsSummaryResponse = {
     used: number;
     blocked_or_failed: number;
   };
+  campaign_leads: {
+    total: number;
+    queued: number;
+    in_progress: number;
+    paused: number;
+    completed: number;
+    failed: number;
+  };
   replies: {
     total_replied: number;
     replied_last_7d: number;
@@ -162,6 +170,15 @@ export async function getOperationsSummary(auth?: AuthContext): Promise<Operatio
     if (scopedOperatorId) query = query.eq('operator_id', scopedOperatorId);
     return configure ? configure(query) : query;
   };
+  const campaignLeadCountQuery = (configure?: (query: any) => any) => {
+    let query: any = scopedOperatorId
+      ? supabase
+          .from('campaign_leads')
+          .select('id,campaigns!inner(operator_id)', { count: 'exact', head: true })
+          .eq('campaigns.operator_id', scopedOperatorId)
+      : supabase.from('campaign_leads').select('id', { count: 'exact', head: true });
+    return configure ? configure(query) : query;
+  };
   const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
   const [
     leadTotalResult,
@@ -172,6 +189,12 @@ export async function getOperationsSummary(auth?: AuthContext): Promise<Operatio
     repliedLast7dResult,
     unreviewedRepliesResult,
     interestedRepliesResult,
+    campaignLeadTotalResult,
+    campaignLeadQueuedResult,
+    campaignLeadInProgressResult,
+    campaignLeadPausedResult,
+    campaignLeadCompletedResult,
+    campaignLeadFailedResult,
   ] = await Promise.all([
     leadCountQuery(),
     leadCountQuery((query) => query.eq('is_used', true)),
@@ -184,6 +207,12 @@ export async function getOperationsSummary(auth?: AuthContext): Promise<Operatio
     leadCountQuery((query) => query.eq('status', 'replied').gte('replied_at', sevenDaysAgoIso)),
     leadCountQuery((query) => query.eq('status', 'replied').or('interest_status.is.null,interest_status.eq.unreviewed')),
     leadCountQuery((query) => query.eq('status', 'replied').eq('interest_status', 'interested')),
+    campaignLeadCountQuery(),
+    campaignLeadCountQuery((query) => query.eq('status', 'queued')),
+    campaignLeadCountQuery((query) => query.in('status', ['pending', 'processing'])),
+    campaignLeadCountQuery((query) => query.eq('status', 'paused')),
+    campaignLeadCountQuery((query) => query.eq('status', 'completed')),
+    campaignLeadCountQuery((query) => query.in('status', ['failed', 'permanently_failed'])),
   ]);
 
   if (campaignsResult.error) throw campaignsResult.error;
@@ -201,6 +230,16 @@ export async function getOperationsSummary(auth?: AuthContext): Promise<Operatio
   ];
   const leadCountError = leadCountResults.find((result) => result.error)?.error;
   if (leadCountError) throw leadCountError;
+  const campaignLeadCountResults = [
+    campaignLeadTotalResult,
+    campaignLeadQueuedResult,
+    campaignLeadInProgressResult,
+    campaignLeadPausedResult,
+    campaignLeadCompletedResult,
+    campaignLeadFailedResult,
+  ];
+  const campaignLeadCountError = campaignLeadCountResults.find((result) => result.error)?.error;
+  if (campaignLeadCountError) throw campaignLeadCountError;
 
   const inboxes = ((inboxesResult.data ?? []) as InboxRow[]).map((row) => ({
     ...row,
@@ -304,6 +343,14 @@ export async function getOperationsSummary(auth?: AuthContext): Promise<Operatio
       free_send_ready: freeSendReady,
       used: usedCount,
       blocked_or_failed: blockedOrFailed,
+    },
+    campaign_leads: {
+      total: Number(campaignLeadTotalResult.count ?? 0),
+      queued: Number(campaignLeadQueuedResult.count ?? 0),
+      in_progress: Number(campaignLeadInProgressResult.count ?? 0),
+      paused: Number(campaignLeadPausedResult.count ?? 0),
+      completed: Number(campaignLeadCompletedResult.count ?? 0),
+      failed: Number(campaignLeadFailedResult.count ?? 0),
     },
     replies: {
       total_replied: Number(repliedResult.count ?? 0),
