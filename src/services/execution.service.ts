@@ -133,6 +133,7 @@ export type CampaignBatchRunSummary = {
   repaired_status_step_mismatch_count: number;
   remaining_status_step_mismatch_count: number;
   claim_reason: string | null;
+  next_delay_eligible_at: string | null;
   claim_path: 'rpc' | 'fallback' | null;
   errors: Array<{
     campaign_lead_id: string | null;
@@ -759,6 +760,45 @@ async function applyClaimDelayGate(input: {
   };
 }
 
+async function inspectQueuedSequenceDelays(campaignId: string): Promise<{
+  blockedCount: number;
+  eligibleCount: number;
+  nextDelayEligibleAt: string | null;
+}> {
+  const [delayMap, queuedRows] = await Promise.all([
+    resolveCampaignStepDelayMap(campaignId),
+    supabase
+      .from('campaign_leads')
+      .select('current_step,last_sent_at')
+      .eq('campaign_id', campaignId)
+      .eq('status', 'queued'),
+  ]);
+  if (queuedRows.error) throw queuedRows.error;
+
+  let blockedCount = 0;
+  let eligibleCount = 0;
+  let nextDelayEligibleAt: string | null = null;
+  const nowMs = Date.now();
+  for (const row of queuedRows.data ?? []) {
+    const currentStep = Number((row as any)?.current_step ?? 1);
+    const delayEval = evaluateLeadSequenceDelay({
+      currentStepRaw: currentStep,
+      lastSentAtRaw: (row as any)?.last_sent_at ?? null,
+      delayDaysRaw: delayMap.get(currentStep) ?? 0,
+      nowMs,
+    });
+    if (delayEval.eligible) {
+      eligibleCount += 1;
+      continue;
+    }
+    blockedCount += 1;
+    if (delayEval.nextEligibleAt && (!nextDelayEligibleAt || delayEval.nextEligibleAt < nextDelayEligibleAt)) {
+      nextDelayEligibleAt = delayEval.nextEligibleAt;
+    }
+  }
+  return { blockedCount, eligibleCount, nextDelayEligibleAt };
+}
+
 function resolveStepProgressionAfterSend(currentStepRaw: unknown, maxStep: number): StepProgressResolution {
   const currentStep = Math.max(1, Number(currentStepRaw ?? 1) || 1);
   const nextStep = currentStep + 1;
@@ -1182,6 +1222,7 @@ export async function getCampaignExecutionDiagnostics(campaignId: string) {
       failed_count: Number(latestBatchMeta?.failed_count ?? 0),
       skipped_count: Number(latestBatchMeta?.skipped_count ?? 0),
       claim_reason: latestBatchMeta?.claim_reason ?? null,
+      next_delay_eligible_at: latestBatchMeta?.next_delay_eligible_at ?? null,
       skip_reasons: latestBatchMeta?.skip_reasons ?? {},
       fatal_error: latestBatchMeta?.fatal_error
         ?? (String((latestRunnerEvent as any)?.type ?? '') === 'CAMPAIGN_BATCH_EXECUTION_FATAL'
@@ -1328,6 +1369,7 @@ export async function runCampaignExecutionBatch(
     repaired_status_step_mismatch_count: 0,
     remaining_status_step_mismatch_count: 0,
     claim_reason: null,
+    next_delay_eligible_at: null,
     claim_path: null,
     errors: [],
     fatal_error: null,
@@ -1363,11 +1405,8 @@ export async function runCampaignExecutionBatch(
     const executions = Array.isArray(claim.executions) ? claim.executions : [];
     summary.claimed_count = executions.length;
     summary.claim_reason = claim.meta.reason ?? null;
+    summary.next_delay_eligible_at = claim.meta.next_delay_eligible_at ?? null;
     summary.claim_path = claim.meta.claim_path ?? null;
-    if (Number(claim.meta.delay_blocked_count ?? 0) > 0) {
-      summary.skipped_count += Number(claim.meta.delay_blocked_count ?? 0);
-      bumpReason(summary.skip_reasons, 'sequence_delay_not_elapsed');
-    }
 
     if (!claim.meta.schedule_allowed) {
       summary.skipped_count = summary.claimed_count;
@@ -1805,10 +1844,20 @@ export async function getNextCampaignExecutions(
   });
   executions = delayGate.eligibleExecutions;
 
+  let observedDelayBlockedCount = delayGate.delayBlockedCount;
+  let observedDelayEligibleCount = 0;
+  let observedNextDelayEligibleAt = delayGate.nextDelayEligibleAt;
+  if (executions.length === 0 && delayGate.delayBlockedCount === 0 && queuedCount > 0) {
+    const queuedDelayState = await inspectQueuedSequenceDelays(campaignId);
+    observedDelayBlockedCount = queuedDelayState.blockedCount;
+    observedDelayEligibleCount = queuedDelayState.eligibleCount;
+    observedNextDelayEligibleAt = queuedDelayState.nextDelayEligibleAt;
+  }
+
   const claimedCount = Array.isArray(executions) ? executions.length : 0;
   let reason: EmptyClaimReason | null = null;
   if (claimedCount === 0) {
-    if (delayGate.delayBlockedCount > 0) reason = 'sequence_delay_not_elapsed';
+    if (observedDelayBlockedCount > 0 && observedDelayEligibleCount === 0) reason = 'sequence_delay_not_elapsed';
     else if (queuedCount === 0 && pendingCount === 0 && processingCount > 0) reason = 'all_processing';
     else if (queuedCount === 0 && pendingCount === 0 && pausedCount > 0) reason = 'all_paused';
     else if (queuedCount === 0 && pendingCount === 0) reason = 'no_queued_leads';
@@ -1825,8 +1874,8 @@ export async function getNextCampaignExecutions(
     pending_count: pendingCount,
     stale_requeued_count: staleRecovery.requeued,
     claimed_count: claimedCount,
-    delay_blocked_count: delayGate.delayBlockedCount,
-    next_delay_eligible_at: delayGate.nextDelayEligibleAt,
+    delay_blocked_count: observedDelayBlockedCount,
+    next_delay_eligible_at: observedNextDelayEligibleAt,
     reason,
     claim_path: claimPath,
   });
@@ -1857,8 +1906,8 @@ export async function getNextCampaignExecutions(
       rotation_used_inbox_id: allocatorPreview.rotation_used_inbox_id,
       rotation_fallback_used: allocatorPreview.rotation_fallback_used,
       rotation_block_reason: allocatorPreview.rotation_block_reason,
-      delay_blocked_count: delayGate.delayBlockedCount,
-      next_delay_eligible_at: delayGate.nextDelayEligibleAt,
+      delay_blocked_count: observedDelayBlockedCount,
+      next_delay_eligible_at: observedNextDelayEligibleAt,
     },
   };
 }

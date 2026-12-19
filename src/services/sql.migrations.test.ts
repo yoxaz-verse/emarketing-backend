@@ -11,6 +11,7 @@ test('current production SQL runbook lists the executable migration order', () =
     'current/20261008_campaign_dynamic_fields.sql',
     'current/20261009_reply_capture_rebuild.sql',
     'current/20261009_cleanup_sequence_delay_notifications.sql',
+    'current/20261219_fix_campaign_claim_sequence_delay_starvation.sql',
   ];
   let previous = -1;
   for (const path of expected) {
@@ -19,6 +20,15 @@ test('current production SQL runbook lists the executable migration order', () =
     previous = position;
     assert.doesNotThrow(() => readFileSync(`sql/${path}`, 'utf8'));
   }
+});
+
+test('campaign claim migration filters delayed rows before the atomic limit', () => {
+  const sql = readFileSync('sql/current/20261219_fix_campaign_claim_sequence_delay_starvation.sql', 'utf8');
+  assert.match(sql, /create or replace function public\.claim_campaign_executions\(/i);
+  assert.match(sql, /create or replace function public\.claim_campaign_executions_fallback\(/i);
+  assert.equal((sql.match(/cl\.last_sent_at[\s\S]*?interval '1 day'[\s\S]*?<= now\(\)/gi) ?? []).length, 2);
+  assert.equal((sql.match(/for update of cl skip locked[\s\S]*?limit v_limit/gi) ?? []).length, 2);
+  assert.match(sql, /notify pgrst,\s*'reload schema'/i);
 });
 
 test('sequence delay notification cleanup is narrow and preserves audit events', () => {

@@ -440,6 +440,7 @@ router.get('/:id/health-summary', async (req, res) => {
         failed_count: Number(meta.failed_count ?? 0),
         skipped_count: Number(meta.skipped_count ?? 0),
         claim_reason: meta.claim_reason ?? null,
+        next_delay_eligible_at: meta.next_delay_eligible_at ?? null,
         skip_reasons: meta.skip_reasons ?? {},
         fatal_error: meta.fatal_error ?? null,
         queue_snapshot_after: meta.queue_snapshot_after ?? null,
