@@ -46,6 +46,7 @@ import { startSocialPublishRunner } from './worker/socialPublishRunner';
 import { startEventIngestionRunner } from './worker/eventIngestionRunner';
 import { startIndustryIntelligenceRunner } from './worker/industryIntelligenceRunner';
 import { startReplyCaptureWorker } from './worker/replyCapture.worker';
+import { startCampaignExecutionRunner } from './worker/campaignExecutionRunner';
 import {
   getEmailValidationWorkerHealth,
   startEmailValidationQueueWorker,
@@ -438,6 +439,12 @@ function listenForRequests(bootState: 'ready' | 'degraded_auth'): Promise<void> 
 }
 
 function startBackgroundRunners() {
+  try {
+    startCampaignExecutionRunner();
+  } catch (error) {
+    console.error('[CAMPAIGN_EXECUTION_RUNNER_BOOT_ERROR]', formatUnknownError(error));
+  }
+
   try {
     startSequenceRunner();
   } catch (error) {

@@ -38,9 +38,6 @@ import {
   resolveMappingValues,
 } from './campaignPersonalization.service';
 
-const RUNNER_WINDOW_TIMEZONE = 'Asia/Kolkata';
-const RUNNER_WINDOW_START_HOUR = 9;
-const RUNNER_WINDOW_END_HOUR = 18;
 const DEFAULT_STALE_PROCESSING_TIMEOUT_MINUTES = 10;
 const FIXED_CAMPAIGN_SENDER_NAME = 'OBAOL Team';
 const FORBIDDEN_SIGNOFF_MARKERS = ['regards, jacob', 'regards, joshua', 'joshua', 'jacob alwin joy', 'jacob supreme'];
@@ -204,22 +201,6 @@ async function claimCampaignExecutionsViaFallback(
     p_campaign_id: campaignId,
     p_limit: batchSize,
   });
-}
-
-function isWithinRunnerWindow(now: Date = new Date()): boolean {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: RUNNER_WINDOW_TIMEZONE,
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-  }).formatToParts(now);
-
-  const hourPart = parts.find((part) => part.type === 'hour')?.value ?? '00';
-  const minutePart = parts.find((part) => part.type === 'minute')?.value ?? '00';
-  const totalMinutes = (Number(hourPart) * 60) + Number(minutePart);
-
-  return totalMinutes >= RUNNER_WINDOW_START_HOUR * 60
-    && totalMinutes < RUNNER_WINDOW_END_HOUR * 60;
 }
 
 function currentMinuteWindowStartUtc(now: Date = new Date()): string {
@@ -492,6 +473,8 @@ async function enforceCampaignMinuteGuard(
 }
 
 export async function getCampaignExecutionWakeState(lastSeenVersion?: string | null) {
+  const scheduleConfig = await getSendingLimitsConfig();
+  const schedule = isNowWithinSendingSchedule(scheduleConfig);
   const { data, error } = await supabase
     .from('campaigns')
     .select('updated_at')
@@ -522,10 +505,11 @@ export async function getCampaignExecutionWakeState(lastSeenVersion?: string | n
   return {
     version,
     changed_since: normalizedLastSeen.length === 0 ? true : version !== normalizedLastSeen,
-    within_window: isWithinRunnerWindow(),
-    timezone: RUNNER_WINDOW_TIMEZONE,
-    window_start: '09:00',
-    window_end: '18:00',
+    within_window: schedule.allowed,
+    schedule_reason: schedule.reason ?? null,
+    timezone: scheduleConfig.schedule_timezone,
+    window_start: scheduleConfig.send_window_start,
+    window_end: scheduleConfig.send_window_end,
   };
 }
 
@@ -924,6 +908,8 @@ export async function getCampaignExecutionDiagnostics(campaignId: string) {
   const campaignIsRunning = String((campaign as any)?.status ?? '').toLowerCase() === 'running';
   const runnerState = !campaignIsRunning
     ? 'idle'
+    : !scheduleGate.allowed
+      ? 'outside_window'
     : String((latestRunnerEvent as any)?.type ?? '') === 'CAMPAIGN_BATCH_EXECUTION_FATAL'
       ? 'failed'
       : runnerAgeSeconds !== null && runnerAgeSeconds <= 150
@@ -1138,7 +1124,7 @@ export async function getCampaignExecutionDiagnostics(campaignId: string) {
     next_actions.push(`Wait for sending window: ${scheduleGate.reason ?? 'outside_allowed_schedule'}`);
   }
   if (campaignIsRunning && runnerState === 'stale') {
-    next_actions.push('Campaign runner heartbeat is stale; verify the active n8n minute workflow and its service credential.');
+    next_actions.push('Campaign runner heartbeat is stale during the sending window; verify the backend campaign runner and Redis connection.');
   }
   if (campaignIsRunning && runnerState === 'failed') {
     next_actions.push(`Latest campaign batch failed: ${String(latestBatchMeta?.fatal_error ?? (latestRunnerEvent as any)?.message ?? 'unknown error')}`);

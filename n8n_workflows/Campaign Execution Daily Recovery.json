@@ -1,0 +1,67 @@
+{
+  "name": "Campaign Execution Daily Recovery",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "5 0 * * *" }] } },
+      "id": "recovery-schedule",
+      "name": "Daily 00:05 IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OBAOL_BACKEND_URL + '/auth/login' }}",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ email: $env.OBAOL_SERVICE_EMAIL, password: $env.OBAOL_SERVICE_PASSWORD }) }}",
+        "options": {}
+      },
+      "id": "recovery-login",
+      "name": "Service Login",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OBAOL_BACKEND_URL + '/execution/system/reset-inbox-counters' }}",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "Authorization", "value": "={{ 'Bearer ' + $json.token }}" }] },
+        "options": {}
+      },
+      "id": "recovery-reset",
+      "name": "Reset Inbox Counters",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OBAOL_BACKEND_URL + '/execution/system/requeue-risky-paused' }}",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "Authorization", "value": "={{ 'Bearer ' + $('Service Login').item.json.token }}" }] },
+        "options": {}
+      },
+      "id": "recovery-requeue",
+      "name": "Requeue Risky Paused",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 0]
+    }
+  ],
+  "connections": {
+    "Daily 00:05 IST": { "main": [[{ "node": "Service Login", "type": "main", "index": 0 }]] },
+    "Service Login": { "main": [[{ "node": "Reset Inbox Counters", "type": "main", "index": 0 }]] },
+    "Reset Inbox Counters": { "main": [[{ "node": "Requeue Risky Paused", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "timezone": "Asia/Kolkata", "executionOrder": "v1" },
+  "versionId": "ff7c0394-9e12-4488-8a89-3886dbde7200",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

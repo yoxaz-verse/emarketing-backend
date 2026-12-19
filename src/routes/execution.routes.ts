@@ -19,6 +19,7 @@ import {
   repairCampaignStateNow,
   unsubscribeCampaignLead,
 } from '../services/execution.service';
+import { getCampaignExecutionRunnerHealth } from '../worker/campaignExecutionRunner';
 import { supabase } from '../supabase';
 import { ingestInboundReply } from '../services/replyIngestService.js';
 import { initiateCampaignVoiceCall } from '../services/voice/voiceExecution.service';
@@ -277,6 +278,10 @@ router.get('/system/wake-check', async (req, res) => {
     const statusCode = Number(err?.statusCode ?? 400);
     res.status(statusCode).json({ error: err.message ?? 'Failed to read wake-check state' });
   }
+});
+
+router.get('/system/campaign-runner-health', (_req, res) => {
+  res.json(getCampaignExecutionRunnerHealth());
 });
 
 router.get('/system/reply-capture-health', async (_req, res) => {

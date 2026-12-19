@@ -1,0 +1,81 @@
+{
+  "name": "Campaign Runner Watchdog",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 5 }] } },
+      "id": "watchdog-schedule",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OBAOL_BACKEND_URL + '/auth/login' }}",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ email: $env.OBAOL_SERVICE_EMAIL, password: $env.OBAOL_SERVICE_PASSWORD }) }}",
+        "options": {}
+      },
+      "id": "watchdog-login",
+      "name": "Service Login",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.OBAOL_BACKEND_URL + '/execution/system/campaign-runner-health' }}",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "Authorization", "value": "={{ 'Bearer ' + $json.token }}" }] },
+        "options": {}
+      },
+      "id": "watchdog-health",
+      "name": "Read Runner Health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [{
+            "id": "runner-healthy",
+            "leftValue": "={{ $json.enabled === true && $json.last_tick_finished_at && (Date.now() - new Date($json.last_tick_finished_at).getTime()) < 180000 && $json.last_outcome !== 'failed' }}",
+            "rightValue": true,
+            "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+          }],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "watchdog-if",
+      "name": "Runner Healthy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [720, 0]
+    },
+    {
+      "parameters": { "errorMessage": "={{ 'Campaign runner watchdog failed: ' + JSON.stringify($json) }}" },
+      "id": "watchdog-error",
+      "name": "Raise Watchdog Alert",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [960, 120]
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": { "main": [[{ "node": "Service Login", "type": "main", "index": 0 }]] },
+    "Service Login": { "main": [[{ "node": "Read Runner Health", "type": "main", "index": 0 }]] },
+    "Read Runner Health": { "main": [[{ "node": "Runner Healthy?", "type": "main", "index": 0 }]] },
+    "Runner Healthy?": { "main": [[], [{ "node": "Raise Watchdog Alert", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "timezone": "Asia/Kolkata", "executionOrder": "v1" },
+  "versionId": "03bf342a-9a13-4623-b51f-4b7f462d7400",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

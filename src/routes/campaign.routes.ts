@@ -12,7 +12,7 @@ import {
 } from '../services/campaign.domain';
 import { getCampaignDeletePreview } from '../services/campaignDelete.service';
 import { getCampaignEngagement, getCampaignRepliesFeed, getCampaignReplyOpenAnalytics, type CampaignEngagementStatus } from '../services/emailTracking.service.js';
-import { getSendingLimitsConfig } from '../services/sendingLimitsConfig.service';
+import { getSendingLimitsConfig, isNowWithinSendingSchedule } from '../services/sendingLimitsConfig.service';
 import { normalizePagination } from '../utils/pagination';
 import {
   getCampaignPersonalizationState,
@@ -404,7 +404,7 @@ router.get('/:id/health-summary', async (req, res) => {
   try {
     const campaignId = String(req.params.id ?? '');
     await assertCampaignAccess(req, campaignId);
-    const [campaignResult, runnerResult, sendResult] = await Promise.all([
+    const [campaignResult, runnerResult, sendResult, sendingConfig] = await Promise.all([
       supabase.from('campaigns').select('id,status').eq('id', campaignId).maybeSingle(),
       supabase.from('system_events')
         .select('type,created_at,message,meta')
@@ -415,19 +415,23 @@ router.get('/:id/health-summary', async (req, res) => {
         .maybeSingle(),
       supabase.from('email_logs').select('sent_at').eq('campaign_id', campaignId).eq('status', 'sent')
         .order('sent_at', { ascending: false }).limit(1).maybeSingle(),
+      getSendingLimitsConfig(),
     ]);
     const firstError = [campaignResult, runnerResult, sendResult].find((result) => result.error)?.error;
     if (firstError) throw firstError;
     const eventAt = String((runnerResult.data as any)?.created_at ?? '').trim() || null;
     const age = eventAt ? Math.max(0, Math.floor((Date.now() - new Date(eventAt).getTime()) / 1000)) : null;
     const isRunning = String((campaignResult.data as any)?.status ?? '').toLowerCase() === 'running';
+    const scheduleGate = isNowWithinSendingSchedule(sendingConfig);
     const state = !isRunning ? 'idle'
+      : !scheduleGate.allowed ? 'outside_window'
       : String((runnerResult.data as any)?.type ?? '') === 'CAMPAIGN_BATCH_EXECUTION_FATAL' ? 'failed'
         : age !== null && age <= 150 ? 'healthy' : 'stale';
     const meta = ((runnerResult.data as any)?.meta ?? {}) as Record<string, any>;
     return res.json({
       runner_health: {
         state,
+        schedule_reason: scheduleGate.reason ?? null,
         last_heartbeat_at: eventAt,
         heartbeat_age_seconds: age,
         last_successful_send_at: (sendResult.data as any)?.sent_at ?? null,
