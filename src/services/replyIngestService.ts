@@ -12,6 +12,8 @@ type InboundReplyPayload = {
   subject?: string;
   received_at?: string;
   leadId?: string;
+  campaignLeadId?: string;
+  campaignId?: string;
   source?: 'imap_poll' | 'manual_api' | 'provider_webhook' | 'unknown';
   skipTrackingEvent?: boolean;
 };
@@ -31,6 +33,14 @@ function toDedupeKey(payload: {
     ? `mid:${payload.messageId}`
     : `fallback:${payload.fromEmail}|${payload.message.slice(0, 200)}|${bucket}`;
   return createHash('sha256').update(base).digest('hex');
+}
+
+export function selectUniqueCampaignContext<T>(candidates: T[]): {
+  candidate: T | null;
+  ambiguous: boolean;
+} {
+  if (candidates.length === 1) return { candidate: candidates[0], ambiguous: false };
+  return { candidate: null, ambiguous: candidates.length > 1 };
 }
 
 async function updateCampaignLeadsToReplied(filter: { id?: string; lead_id?: string }) {
@@ -58,12 +68,26 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
 
   // Resolve order: message-id correlation -> explicit leadId -> from-email fallback.
   let lead: any = null;
-  let campaignLeadId: string | null = null;
-  let campaignId: string | null = null;
+  let campaignLeadId: string | null = String(input.campaignLeadId ?? '') || null;
+  let campaignId: string | null = String(input.campaignId ?? '') || null;
   let resolvedInboxId: string | null = null;
   let resolvedToEmail: string | null = null;
 
-  if (messageId) {
+  if (campaignLeadId) {
+    const { data: explicitCampaignLead, error } = await supabase
+      .from('campaign_leads')
+      .select('id,campaign_id,lead_id,assigned_inbox_id,leads:lead_id(id,email,status,interest_status)')
+      .eq('id', campaignLeadId)
+      .maybeSingle();
+    if (error) throw error;
+    if (explicitCampaignLead) {
+      campaignId = String((explicitCampaignLead as any).campaign_id ?? '') || campaignId;
+      resolvedInboxId = String((explicitCampaignLead as any).assigned_inbox_id ?? '') || null;
+      lead = (explicitCampaignLead as any).leads ?? null;
+    }
+  }
+
+  if (!campaignLeadId && messageId) {
     const { data: mailLog } = await supabase
       .from('email_logs')
       .select('campaign_lead_id,campaign_id,inbox_id,lead_id,to_email')
@@ -114,12 +138,39 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
 
   const resolvedLeadId = String(lead?.id ?? '');
 
+  // Sender-only matching identifies a person, not necessarily the campaign they
+  // replied to. Only infer campaign context when exactly one plausible campaign
+  // lead exists; otherwise keep the reply unmatched for manual review.
+  let ambiguousCampaignContext = false;
+  if (resolvedLeadId && !campaignLeadId) {
+    const { data: candidates, error } = await supabase
+      .from('campaign_leads')
+      .select('id,campaign_id,assigned_inbox_id')
+      .eq('lead_id', resolvedLeadId)
+      .in('status', ['queued', 'processing', 'paused', 'completed', 'replied'])
+      .order('processing_at', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(2);
+    if (error) throw error;
+    const selection = selectUniqueCampaignContext((candidates ?? []) as any[]);
+    if (selection.candidate) {
+      const candidate = selection.candidate as any;
+      campaignLeadId = String(candidate.id);
+      campaignId = String(candidate.campaign_id ?? '') || null;
+      resolvedInboxId = String(candidate.assigned_inbox_id ?? '') || null;
+    } else if (selection.ambiguous) {
+      ambiguousCampaignContext = true;
+    }
+  }
+
+  const attributionMatched = Boolean(resolvedLeadId && !ambiguousCampaignContext);
+
   const { error: ingestInsertError } = await supabase
     .from('reply_ingest_events')
     .insert({
       dedupe_key: dedupeKey,
       lead_id: resolvedLeadId || null,
-      matched: Boolean(resolvedLeadId),
+      matched: attributionMatched,
       from_email: fromEmail || null,
       inbox_email: inboxEmail || null,
       message_id: messageId || null,
@@ -129,6 +180,10 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
       subject: input.subject || null,
       message: message || null,
       received_at: receivedAtIso,
+      campaign_id: campaignId,
+      campaign_lead_id: campaignLeadId,
+      match_source: campaignLeadId ? (messageId ? 'parent_message_id' : 'unique_campaign_lead') : null,
+      match_confidence: campaignLeadId ? 'high' : (resolvedLeadId ? 'low' : null),
     });
 
   if (ingestInsertError) {
@@ -156,16 +211,19 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
 
   const finalLeadId = resolvedLeadId;
 
-  if (!finalLeadId) {
+  if (!finalLeadId || ambiguousCampaignContext) {
     await supabase.from('system_events').insert({
       type: 'UNMATCHED_REPLY_RECEIVED',
       entity: 'reply_ingest_events',
-      message: `Reply received from unknown sender ${fromEmail || '[missing-from]'}`,
+      message: ambiguousCampaignContext
+        ? `Reply from ${fromEmail || '[missing-from]'} requires campaign attribution review.`
+        : `Reply received from unknown sender ${fromEmail || '[missing-from]'}`,
       meta: {
         from_email: fromEmail || null,
         inbox_email: inboxEmail || null,
         message_id: messageId || null,
         dedupe_key: dedupeKey,
+        reason: ambiguousCampaignContext ? 'ambiguous_campaign_context' : 'unknown_sender',
       },
     });
     const { error: processedError } = await supabase
@@ -173,7 +231,7 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
       .update({ processed_at: new Date().toISOString() })
       .eq('dedupe_key', dedupeKey);
     if (processedError) throw processedError;
-    return { success: true, matched: false, deduped: Boolean(ingestInsertError), campaign_lead_id: campaignLeadId ?? undefined };
+    return { success: true, matched: false, deduped: Boolean(ingestInsertError), reason: ambiguousCampaignContext ? 'ambiguous_campaign_context' : 'unknown_sender' };
   }
 
   // Mark lead replied and keep manual review queue.
@@ -195,28 +253,6 @@ export async function ingestInboundReply(input: InboundReplyPayload) {
     const updated = await updateCampaignLeadsToReplied({ id: campaignLeadId });
     if (updated === 0) {
       console.warn('[REPLY_INGEST_CAMPAIGN_LEAD_STATUS_NOT_UPDATED]', { campaignLeadId, dedupeKey, finalLeadId });
-    }
-  } else {
-    const updated = await updateCampaignLeadsToReplied({ lead_id: finalLeadId });
-    if (updated === 0) {
-      console.warn('[REPLY_INGEST_CAMPAIGN_LEAD_STATUS_NOT_UPDATED]', { finalLeadId, dedupeKey });
-    }
-
-    // Try to resolve campaign context for tracking when message-id is missing.
-    const { data: latestCampaignLead } = await supabase
-      .from('campaign_leads')
-      .select('id,campaign_id,assigned_inbox_id')
-      .eq('lead_id', finalLeadId)
-      .in('status', ['replied', 'completed', 'processing', 'paused', 'queued'])
-      .order('processing_at', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (latestCampaignLead) {
-      campaignLeadId = String((latestCampaignLead as any)?.id ?? '') || campaignLeadId;
-      campaignId = String((latestCampaignLead as any)?.campaign_id ?? '') || campaignId;
-      resolvedInboxId = String((latestCampaignLead as any)?.assigned_inbox_id ?? '') || resolvedInboxId;
     }
   }
 

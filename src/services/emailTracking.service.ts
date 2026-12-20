@@ -335,6 +335,30 @@ export async function ingestProviderEmailEvent(input: Record<string, unknown>) {
 
   if (insertErr) {
     if (String((insertErr as any)?.code ?? '') === '23505') {
+      // Tracking persistence may have succeeded while reply projection failed.
+      // Always resume the idempotent reply projector on webhook retries.
+      if (normalized.event_type === 'reply') {
+        const replyResult = await ingestInboundReply({
+          from_email: normalized.from_email ?? undefined,
+          message: normalized.message ?? undefined,
+          message_id: normalized.provider_message_id,
+          received_at: normalized.event_at,
+          leadId: correlation.lead_id ? String(correlation.lead_id) : undefined,
+          campaignLeadId: correlation.campaign_lead_id ? String(correlation.campaign_lead_id) : undefined,
+          campaignId: correlation.campaign_id ? String(correlation.campaign_id) : undefined,
+          source: 'provider_webhook',
+          skipTrackingEvent: true,
+        });
+        return {
+          success: true,
+          deduped: true,
+          matched: Boolean(correlation.campaign_lead_id || correlation.lead_id),
+          event_type: normalized.event_type,
+          campaign_lead_id: correlation.campaign_lead_id,
+          reply: replyResult,
+          confidence: correlation.confidence,
+        };
+      }
       return {
         success: true,
         deduped: true,
@@ -354,6 +378,8 @@ export async function ingestProviderEmailEvent(input: Record<string, unknown>) {
       message_id: normalized.provider_message_id,
       received_at: normalized.event_at,
       leadId: correlation.lead_id ? String(correlation.lead_id) : undefined,
+      campaignLeadId: correlation.campaign_lead_id ? String(correlation.campaign_lead_id) : undefined,
+      campaignId: correlation.campaign_id ? String(correlation.campaign_id) : undefined,
       source: 'provider_webhook',
       skipTrackingEvent: true,
     });
@@ -893,7 +919,7 @@ export async function getCampaignReplyOpenAnalytics(campaignId: string) {
     delivered,
     opened,
     not_opened,
-    replied: strict_replied,
+    replied: effective_replied,
     not_replied,
     bounced_hard,
     bounced_soft,
@@ -908,13 +934,13 @@ export async function getCampaignReplyOpenAnalytics(campaignId: string) {
     open_rate_visibility_reason,
     open_confidence,
     metrics_data_freshness: new Date().toISOString(),
-    reply_rate: sent > 0 ? Number(((strict_replied / sent) * 100).toFixed(2)) : 0,
+    reply_rate: sent > 0 ? Number(((effective_replied / sent) * 100).toFixed(2)) : 0,
     strict_replied_count: strict_replied,
     effective_replied_count: effective_replied,
     inferred_replied_count,
     response_provenance: {
       mode: 'hybrid',
-      replied_source: 'tracking_only',
+      replied_source: 'deduplicated_tracking_and_status',
       fallback_enabled: true,
       strict_replied_count: strict_replied,
       effective_replied_count: effective_replied,

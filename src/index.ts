@@ -749,8 +749,8 @@ async function checkReplyTrackingSchemaReadiness() {
   }> = [
     {
       table: 'reply_ingest_events',
-      columns: ['dedupe_key', 'matched', 'from_email', 'inbox_email', 'message_id', 'message', 'received_at', 'lead_id'],
-      fix: 'Apply Backend/sql/20260522_reply_open_tracking_recovery.sql and restart backend.',
+      columns: ['dedupe_key', 'matched', 'from_email', 'inbox_email', 'message_id', 'message', 'received_at', 'lead_id', 'campaign_id', 'campaign_lead_id', 'match_source', 'match_confidence', 'processed_at'],
+      fix: 'Apply Backend/sql/current/20261220_reply_capture_attribution.sql and restart backend.',
     },
     {
       table: 'email_tracking_events',

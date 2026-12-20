@@ -61,6 +61,15 @@ export function planUidFetch(lastUid: number, maxUid: number): string | null {
   return start <= end ? `${start}:${end}` : null;
 }
 
+export function selectOutboundParentMessageId(
+  inReplyTo: string | null,
+  references: string[],
+): string | null {
+  if (inReplyTo) return inReplyTo;
+  // RFC 5322 References are ordered from thread root to the immediate parent.
+  return references.length > 0 ? references[references.length - 1] : null;
+}
+
 export function sanitizeImapError(error: unknown): { message: string; code: string | null } {
   const value = error && typeof error === 'object' ? error as Record<string, unknown> : {};
   const message = String(value.message ?? error ?? 'IMAP operation failed')

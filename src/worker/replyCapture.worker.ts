@@ -1,4 +1,6 @@
 import { supabase } from '../supabase.js';
+import IORedis from 'ioredis';
+import { randomUUID } from 'crypto';
 import { decryptSecret } from '../utils/sendEncryption.js';
 import { ingestInboundReply } from '../services/replyIngestService.js';
 import { formatUnknownError } from '../utils/errorFormat.js';
@@ -6,6 +8,7 @@ import {
   classifyReplyCaptureInbox,
   deriveReplyCaptureStatus,
   planUidFetch,
+  selectOutboundParentMessageId,
   ReplyCapturePhase,
   ReplyCaptureStatus,
   sanitizeImapError,
@@ -74,6 +77,35 @@ const DEFAULT_IMAP_SECURE = String(process.env.REPLY_CAPTURE_IMAP_SECURE ?? 'tru
 const DEFAULT_IMAP_HOST = String(process.env.REPLY_CAPTURE_IMAP_HOST ?? '').trim().toLowerCase();
 const BACKFILL_DAYS = Math.max(1, Number(process.env.REPLY_CAPTURE_BACKFILL_DAYS ?? 7));
 const BACKFILL_ENABLED = String(process.env.REPLY_CAPTURE_BACKFILL_ENABLED ?? 'true').toLowerCase() === 'true';
+const REPLY_CAPTURE_LEASE_KEY = 'reply-capture:poll-cycle';
+const REPLY_CAPTURE_LEASE_SECONDS = Math.max(30, Math.ceil(POLL_INTERVAL_MS / 1000) * 2);
+
+let leaseRedis: IORedis | null = null;
+function getLeaseRedis() {
+  const url = String(process.env.REDIS_URL ?? '').trim();
+  if (!url) return null;
+  if (!leaseRedis) leaseRedis = new IORedis(url, { maxRetriesPerRequest: 1, enableReadyCheck: false });
+  return leaseRedis;
+}
+
+async function acquireCycleLease(): Promise<{ acquired: boolean; release: () => Promise<void> }> {
+  const redis = getLeaseRedis();
+  if (!redis) return { acquired: true, release: async () => undefined };
+  const token = randomUUID();
+  const result = await redis.set(REPLY_CAPTURE_LEASE_KEY, token, 'EX', REPLY_CAPTURE_LEASE_SECONDS, 'NX');
+  return {
+    acquired: result === 'OK',
+    release: async () => {
+      if (result !== 'OK') return;
+      await redis.eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+        1,
+        REPLY_CAPTURE_LEASE_KEY,
+        token,
+      );
+    },
+  };
+}
 
 let timer: NodeJS.Timeout | null = null;
 let cycleRunning = false;
@@ -317,7 +349,7 @@ async function pollInbox(target: InboxPollTarget) {
         const references = Array.isArray(parsed.references) ? parsed.references.map(normalizeMessageId).filter(Boolean) as string[] : [];
         // Correlation uses the outbound parent only. The inbound message ID is
         // independently stored in own_message_id for dedupe and threading.
-        const messageId = inReplyTo || references[0] || null;
+        const messageId = selectOutboundParentMessageId(inReplyTo, references);
         const text = String(parsed.text ?? parsed.html ?? '').trim();
 
         state.phase = 'ingesting';
@@ -401,8 +433,11 @@ async function pollInbox(target: InboxPollTarget) {
 async function runPollCycle() {
   if (!ENABLED || cycleRunning) return;
   cycleRunning = true;
+  let lease: Awaited<ReturnType<typeof acquireCycleLease>> | null = null;
   health.last_cycle_error = null;
   try {
+    lease = await acquireCycleLease();
+    if (!lease.acquired) return;
     const discovery = await getInboxTargets();
     const targets = discovery.targets;
     health.configured_active_inbox_count = discovery.configuredCount;
@@ -458,6 +493,11 @@ async function runPollCycle() {
     health.status = 'failed';
     throw error;
   } finally {
+    if (lease?.acquired) {
+      try { await lease.release(); } catch (error) {
+        console.error('[REPLY_CAPTURE_LEASE_RELEASE_ERROR]', formatUnknownError(error));
+      }
+    }
     cycleRunning = false;
   }
 }

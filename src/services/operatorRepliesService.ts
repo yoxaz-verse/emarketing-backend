@@ -14,7 +14,7 @@ export async function getOperatorReplies(
     .select('id,event_at,lead_id,campaign_id,campaign_lead_id,inbox_id,raw_payload,from_email,to_email,matched', { count: 'exact' })
     .eq('event_type', 'reply')
     .order('event_at', { ascending: false })
-    .range(from, to);
+    .range(0, 4999);
 
   if (options?.campaignId) {
     trackingQuery = trackingQuery.eq('campaign_id', String(options.campaignId));
@@ -48,7 +48,7 @@ export async function getOperatorReplies(
     `, { count: 'exact' })
     .eq('status', 'replied')
     .order('created_at', { ascending: false })
-    .range(from, to);
+    .range(0, 4999);
 
   if (options?.campaignId) {
     campaignLeadQuery = campaignLeadQuery.eq('campaign_id', String(options.campaignId));
@@ -100,9 +100,11 @@ export async function getOperatorReplies(
     }
   }
 
+  const seenStrictCampaignLeads = new Set<string>();
   const strictRows = (trackingRows ?? [])
     .map((trackingRow: any) => {
       const campaignLeadId = String(trackingRow?.campaign_lead_id ?? '').trim();
+      if (!campaignLeadId || seenStrictCampaignLeads.has(campaignLeadId)) return null;
       const trackingLeadId = String(trackingRow?.lead_id ?? '').trim();
       const campaignLead = (repliedCampaignLeads ?? []).find((row: any) =>
         String(row?.id ?? '') === campaignLeadId
@@ -110,6 +112,10 @@ export async function getOperatorReplies(
       );
       const lead = campaignLead?.leads;
       if (!lead) return null;
+      if (operatorId && String((lead as any)?.operator_id ?? '') !== String(operatorId)) return null;
+      if (options?.reviewStatus === 'unreviewed' && String((lead as any)?.interest_status ?? '') !== 'unreviewed') return null;
+      if (options?.reviewStatus === 'reviewed' && !['interested', 'not_interested'].includes(String((lead as any)?.interest_status ?? ''))) return null;
+      seenStrictCampaignLeads.add(campaignLeadId);
 
       const campaignId = String(trackingRow?.campaign_id ?? '').trim();
       const rawPayload = (trackingRow?.raw_payload && typeof trackingRow.raw_payload === 'object')
@@ -204,12 +210,13 @@ export async function getOperatorReplies(
       };
     });
 
-  const rows = [...strictRows, ...fallbackRows].sort((a: any, b: any) => {
+  const effectiveRows = [...strictRows, ...fallbackRows].sort((a: any, b: any) => {
     const aTs = new Date(String(a?.replied_at ?? '')).getTime();
     const bTs = new Date(String(b?.replied_at ?? '')).getTime();
     return bTs - aTs;
-  }).slice(0, pageSize);
-  return { rows, total: Number(trackingCount ?? 0) + Number(fallbackCount ?? 0), page, page_size: pageSize };
+  });
+  const rows = effectiveRows.slice(from, to + 1);
+  return { rows, total: effectiveRows.length, page, page_size: pageSize };
 }
 
 export async function reviewLeadInterest(params: {
@@ -373,7 +380,7 @@ export async function getUnmatchedReplyEvents(
 
   let query: any = supabase
     .from('reply_ingest_events')
-    .select('id,from_email,inbox_email,message_id,message,received_at,matched,lead_id')
+    .select('id,from_email,inbox_email,message_id,message,received_at,matched,lead_id,campaign_id,campaign_lead_id,match_source,match_confidence')
     .eq('matched', false)
     .order('received_at', { ascending: false })
     .limit(200);
@@ -554,24 +561,7 @@ export async function mapUnmatchedReplyToLead(params: {
     if (campaignLeadUpdateError) {
       throw new Error(`map_unmatched_reply_failed: campaign_lead_update_error: ${campaignLeadUpdateError.message}`);
     }
-  } else {
-    const { error: campaignLeadUpdateError } = await supabase
-      .from('campaign_leads')
-      .update({ status: 'replied' })
-      .eq('lead_id', leadId)
-      .in('status', ['queued', 'processing', 'paused', 'completed']);
-    if (campaignLeadUpdateError) {
-      throw new Error(`map_unmatched_reply_failed: campaign_lead_update_error: ${campaignLeadUpdateError.message}`);
-    }
   }
-
-  await supabase
-    .from('reply_ingest_events')
-    .update({
-      matched: true,
-      lead_id: leadId,
-    })
-    .eq('id', eventId);
 
   let campaignLeadId: string | null = params.campaignLeadId ? String(params.campaignLeadId) : null;
   let campaignId: string | null = null;
@@ -606,22 +596,18 @@ export async function mapUnmatchedReplyToLead(params: {
     }
   }
 
-  if (!campaignLeadId) {
-    const { data: latestCampaignLead } = await supabase
-      .from('campaign_leads')
-      .select('id,campaign_id,assigned_inbox_id,leads(email)')
-      .eq('lead_id', leadId)
-      .order('processing_at', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (latestCampaignLead) {
-      campaignLeadId = String((latestCampaignLead as any)?.id ?? '') || null;
-      campaignId = String((latestCampaignLead as any)?.campaign_id ?? '') || campaignId;
-      resolvedInboxId = String((latestCampaignLead as any)?.assigned_inbox_id ?? '') || resolvedInboxId;
-      toEmail = String((latestCampaignLead as any)?.leads?.email ?? '').trim().toLowerCase() || toEmail;
-    }
-  }
+  const { error: replyEventUpdateError } = await supabase
+    .from('reply_ingest_events')
+    .update({
+      matched: Boolean(campaignLeadId),
+      lead_id: leadId,
+      campaign_id: campaignId,
+      campaign_lead_id: campaignLeadId,
+      match_source: campaignLeadId ? 'manual_review' : null,
+      match_confidence: campaignLeadId ? 'high' : 'low',
+    })
+    .eq('id', eventId);
+  if (replyEventUpdateError) throw replyEventUpdateError;
 
   const eventAt = String((eventRow as any)?.received_at ?? now);
   const trackingDedupeKey = createHash('sha256')

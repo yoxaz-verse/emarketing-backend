@@ -23,6 +23,10 @@ begin
       and c.status = 'running'
       and cl.status = 'queued'
       and (
+        cl.next_retry_at is null
+        or cl.next_retry_at <= now()
+      )
+      and (
         coalesce(cl.current_step, 1) <= 1
         or (
           cl.last_sent_at is not null
@@ -66,6 +70,10 @@ begin
     where cl.campaign_id = p_campaign_id
       and c.status = 'running'
       and cl.status = 'queued'
+      and (
+        cl.next_retry_at is null
+        or cl.next_retry_at <= now()
+      )
       and (
         coalesce(cl.current_step, 1) <= 1
         or (

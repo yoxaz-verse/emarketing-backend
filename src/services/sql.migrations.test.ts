@@ -12,6 +12,7 @@ test('current production SQL runbook lists the executable migration order', () =
     'current/20261009_reply_capture_rebuild.sql',
     'current/20261009_cleanup_sequence_delay_notifications.sql',
     'current/20261219_fix_campaign_claim_sequence_delay_starvation.sql',
+    'current/20261220_reply_capture_attribution.sql',
   ];
   let previous = -1;
   for (const path of expected) {
@@ -27,6 +28,7 @@ test('campaign claim migration filters delayed rows before the atomic limit', ()
   assert.match(sql, /create or replace function public\.claim_campaign_executions\(/i);
   assert.match(sql, /create or replace function public\.claim_campaign_executions_fallback\(/i);
   assert.equal((sql.match(/cl\.last_sent_at[\s\S]*?interval '1 day'[\s\S]*?<= now\(\)/gi) ?? []).length, 2);
+  assert.equal((sql.match(/cl\.next_retry_at is null[\s\S]*?cl\.next_retry_at <= now\(\)/gi) ?? []).length, 2);
   assert.equal((sql.match(/for update of cl skip locked[\s\S]*?limit v_limit/gi) ?? []).length, 2);
   assert.match(sql, /notify pgrst,\s*'reload schema'/i);
 });
@@ -47,6 +49,14 @@ test('reply capture rebuild is guarded and preserves old campaigns from resendin
   assert.match(sql, /set status = 'completed', status_reason = 'reply_history_reset'/i);
   assert.match(sql, /delete from public\.email_tracking_events where event_type = 'reply'/i);
   assert.match(sql, /delete from public\.reply_ingest_events/i);
+});
+
+test('reply capture attribution migration preserves campaign provenance', () => {
+  const sql = readFileSync('sql/current/20261220_reply_capture_attribution.sql', 'utf8');
+  assert.match(sql, /add column if not exists campaign_id uuid/i);
+  assert.match(sql, /add column if not exists campaign_lead_id uuid/i);
+  assert.match(sql, /add column if not exists match_source text/i);
+  assert.match(sql, /add column if not exists match_confidence text/i);
 });
 
 test('schema cleanup audit is read-only and current excludes confirmed-applied repairs', () => {

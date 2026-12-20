@@ -5,11 +5,18 @@ import {
   classifyReplyCaptureInbox,
   deriveReplyCaptureStatus,
   planUidFetch,
+  selectOutboundParentMessageId,
   sanitizeImapError,
 } from './replyCapture.utils';
 
 test('does not issue a fetch for an empty mailbox', () => {
   assert.equal(planUidFetch(0, 0), null);
+});
+
+test('uses In-Reply-To first and otherwise the immediate parent reference', () => {
+  assert.equal(selectOutboundParentMessageId('direct-parent', ['root', 'older']), 'direct-parent');
+  assert.equal(selectOutboundParentMessageId(null, ['root', 'immediate-parent']), 'immediate-parent');
+  assert.equal(selectOutboundParentMessageId(null, []), null);
 });
 
 test('does not issue a fetch when the cursor is already current', () => {
